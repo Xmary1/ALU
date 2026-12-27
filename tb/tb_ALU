@@ -1,0 +1,402 @@
+interface test_in(input clk);
+  logic [15:0] instruction;
+  logic        instruction_valid;
+  logic [1:0]  wait_before_execute;
+  logic        reset;
+
+  clocking driver @(negedge clk);
+    output instruction, instruction_valid, wait_before_execute;
+  endclocking
+  modport DRIVER(clocking driver);
+
+  clocking monitor_in @(negedge clk);
+    input reset, instruction, instruction_valid, wait_before_execute;
+  endclocking
+  modport MONITOR_IN(clocking monitor_in);
+endinterface
+
+
+interface test_out(input clk);
+  logic       result_valid;
+  logic       buffer_valid;
+  logic [7:0] result;
+
+  clocking monitor_out @(negedge clk);
+    input result, result_valid, buffer_valid;
+  endclocking
+  modport MONITOR_OUT(clocking monitor_out);
+endinterface
+
+
+class Transaction;
+  rand logic [15:0] instr;
+  logic             resett;
+  logic             instr_valid;
+  logic [1:0]       wait_before_exec;
+  logic             res_valid;
+  logic [7:0]       res;
+endclass
+
+
+class Generator;
+  typedef mailbox #(Transaction) T_mbx;
+  Transaction tr;
+  T_mbx       mbx;
+  int         num_transactions;
+
+  function new(T_mbx mbx, int num_transactions);
+    this.mbx              = mbx;
+    this.num_transactions = num_transactions;
+  endfunction
+
+  task run;
+    repeat (num_transactions) begin
+      tr = new();
+      assert(tr.randomize());
+      $display("[GENERATOR] Time=%0t instr=%04h", $time, tr.instr);
+      mbx.put(tr);
+    end
+  endtask
+endclass
+
+
+class Driver;
+  typedef mailbox #(Transaction) DT_mbx;
+  Transaction                 tr;
+  DT_mbx                      mbx;
+  virtual test_in.DRIVER      if_driver;
+  virtual test_in.MONITOR_IN  if_mon_in;
+  virtual test_out.MONITOR_OUT if_status;
+  int                         num_transactions;
+
+  function new(
+    DT_mbx                       mbx,
+    virtual test_in.DRIVER       if_driver,
+    virtual test_in.MONITOR_IN   if_mon_in,
+    virtual test_out.MONITOR_OUT if_status,
+    int                          num_transactions
+  );
+    this.mbx              = mbx;
+    this.if_driver        = if_driver;
+    this.if_mon_in        = if_mon_in;
+    this.if_status        = if_status;
+    this.num_transactions = num_transactions;
+  endfunction
+
+  task main;
+    int sent      = 0;
+    int idle_left = 6; // Exceeds INT_QUEUE_SIZE to prove no credit-leak deadlock
+
+    if_driver.driver.instruction         <= 16'd0;
+    if_driver.driver.instruction_valid   <= 1'b0;
+    if_driver.driver.wait_before_execute <= 2'd0;
+
+    forever begin
+      @(if_driver.driver);
+      if_driver.driver.instruction_valid   <= 1'b0;
+      if_driver.driver.wait_before_execute <= $urandom_range(0, 3);
+
+      if (!if_mon_in.monitor_in.reset) begin
+        if (idle_left > 0) begin
+          idle_left--;
+        end else if (if_status.monitor_out.buffer_valid &&
+                     (sent < num_transactions) &&
+                     ($urandom_range(0, 3) != 0)) begin
+          if (mbx.try_get(tr)) begin
+            if_driver.driver.instruction       <= tr.instr;
+            if_driver.driver.instruction_valid <= 1'b1;
+            sent++;
+            $display("[DRIVER] Time=%0t instr=%04h (%0d/%0d)", $time, tr.instr, sent, num_transactions);
+          end
+        end
+      end
+    end
+  endtask
+endclass
+
+
+class Monitor_IN;
+  typedef mailbox #(Transaction) MT_mbx;
+  Transaction                tr;
+  MT_mbx                     mbx;
+  virtual test_in.MONITOR_IN if_monitor;
+
+  function new(MT_mbx mbx, virtual test_in.MONITOR_IN if_monitor);
+    this.mbx        = mbx;
+    this.if_monitor = if_monitor;
+  endfunction
+
+  task main;
+    forever begin
+      @(if_monitor.monitor_in);
+      tr = new();
+      tr.resett           = if_monitor.monitor_in.reset;
+      tr.instr            = if_monitor.monitor_in.instruction;
+      tr.instr_valid      = if_monitor.monitor_in.instruction_valid;
+      tr.wait_before_exec = if_monitor.monitor_in.wait_before_execute;
+      mbx.put(tr);
+    end
+  endtask
+endclass
+
+
+class MonitorOut;
+  typedef mailbox #(Transaction) MOT_mbx;
+  Transaction                  tr;
+  MOT_mbx                      mbx;
+  virtual test_out.MONITOR_OUT if_mon_out;
+
+  function new(MOT_mbx mbx, virtual test_out.MONITOR_OUT if_mon_out);
+    this.mbx        = mbx;
+    this.if_mon_out = if_mon_out;
+  endfunction
+
+  task main;
+    forever begin
+      @(if_mon_out.monitor_out);
+      tr = new();
+      tr.res_valid = if_mon_out.monitor_out.result_valid;
+      tr.res       = if_mon_out.monitor_out.result;
+      mbx.put(tr);
+    end
+  endtask
+endclass
+
+
+class Scoreboard;
+  typedef mailbox #(Transaction) MT_mbx;
+  MT_mbx mon_in_mbx, mon_out_mbx;
+
+  typedef struct {
+    logic [3:0] prio;
+    int         seq;
+    logic [7:0] expected;
+  } pending_t;
+
+  typedef struct {
+    logic       valid;
+    logic [7:0] expected;
+    logic [3:0] prio;
+  } pipe_stage_t;
+
+  pending_t    pending[$];
+  pipe_stage_t pipe_de, pipe_ex, pipe_store, pipe_out;
+
+  int queue_size;
+  int sb_available;
+  int sb_wait_count;
+  int seq_ctr;
+  int num_transactions;
+  int completed, mismatches;
+
+  function new(MT_mbx mon_in_mbx, MT_mbx mon_out_mbx, int num_transactions, int queue_size = 4);
+    this.mon_in_mbx       = mon_in_mbx;
+    this.mon_out_mbx      = mon_out_mbx;
+    this.num_transactions = num_transactions;
+    this.queue_size       = queue_size;
+    completed             = 0;
+    mismatches            = 0;
+    reset_model();
+  endfunction
+
+  function void reset_model();
+    pending.delete();
+    pipe_de.valid       = 1'b0; pipe_de.expected    = 8'd0; pipe_de.prio    = 4'd0;
+    pipe_ex.valid       = 1'b0; pipe_ex.expected    = 8'd0; pipe_ex.prio    = 4'd0;
+    pipe_store.valid    = 1'b0; pipe_store.expected = 8'd0; pipe_store.prio = 4'd0;
+    pipe_out.valid      = 1'b0; pipe_out.expected   = 8'd0; pipe_out.prio   = 4'd0;
+    sb_available        = queue_size;
+    sb_wait_count       = 0;
+    seq_ctr             = 0;
+  endfunction
+
+  function logic [7:0] alu_op(logic [1:0] op, logic [3:0] a, logic [3:0] b);
+    case (op)
+      2'b00:   alu_op = {4'b0, a} + {4'b0, b};
+      2'b01:   alu_op = {4'b0, a} - {4'b0, b};
+      2'b10:   alu_op = {4'b0, a & b};
+      2'b11:   alu_op = {4'b0, a | b};
+      default: alu_op = 8'd0;
+    endcase
+  endfunction
+
+  task main;
+    Transaction  tin, tout;
+    bit          do_push, do_dequeue, prev_res_valid;
+    int          best_i;
+    pending_t    e;
+    pipe_stage_t next_de;
+
+    while (completed + mismatches < num_transactions) begin
+      mon_in_mbx.get(tin);
+      mon_out_mbx.get(tout);
+
+      if (tin.resett === 1'b1) begin
+        reset_model();
+        continue;
+      end
+
+      prev_res_valid = pipe_out.valid;
+
+      // Mirror DUT combinational decisions
+      do_push    = (tin.instr_valid === 1'b1) && (sb_available != 0);
+      do_dequeue = (pending.size() > 0) && (sb_wait_count == 0);
+
+      next_de.valid    = 1'b0;
+      next_de.expected = 8'd0;
+      next_de.prio     = 4'd0;
+
+      if (do_dequeue) begin
+        best_i = 0;
+        for (int i = 1; i < pending.size(); i++) begin
+          if ((pending[i].prio < pending[best_i].prio) ||
+              ((pending[i].prio == pending[best_i].prio) && (pending[i].seq < pending[best_i].seq))) begin
+            best_i = i;
+          end
+        end
+        next_de.valid    = 1'b1;
+        next_de.expected = pending[best_i].expected;
+        next_de.prio     = pending[best_i].prio;
+        pending.delete(best_i);
+        sb_wait_count    = tin.wait_before_exec;
+      end else if (sb_wait_count != 0) begin
+        sb_wait_count--;
+      end
+
+      if (do_push) begin
+        e.prio     = tin.instr[3:0];
+        e.seq      = seq_ctr++;
+        e.expected = alu_op(tin.instr[15:14], tin.instr[11:8], tin.instr[7:4]);
+        pending.push_back(e);
+      end
+
+      if (do_push)        sb_available--;
+      if (prev_res_valid) sb_available++;
+
+      pipe_out   = pipe_store;
+      pipe_store = pipe_ex;
+      pipe_ex    = pipe_de;
+      pipe_de    = next_de;
+
+      if (tout.res_valid !== pipe_out.valid) begin
+        mismatches++;
+        $display("[SB] VALID MISMATCH Time=%0t exp_valid=%0b got_valid=%0b (got_res=%0d)",
+                 $time, pipe_out.valid, tout.res_valid, tout.res);
+      end else if (pipe_out.valid) begin
+        if (tout.res !== pipe_out.expected) begin
+          mismatches++;
+          $display("[SB] DATA MISMATCH Time=%0t expected=%0d got=%0d (prio=%0d)",
+                   $time, pipe_out.expected, tout.res, pipe_out.prio);
+        end else begin
+          completed++;
+          $display("[SB] MATCH #%0d Time=%0t result=%0d (prio=%0d)",
+                   completed, $time, tout.res, pipe_out.prio);
+        end
+      end
+    end
+
+    $display("[SB] Done: %0d/%0d checked, %0d mismatches", completed + mismatches, num_transactions, mismatches);
+  endtask
+endclass
+
+
+class Environment;
+  Generator  gen;
+  Driver     drv;
+  Monitor_IN mon_in;
+  MonitorOut mon_out;
+  Scoreboard sb;
+
+  virtual test_in  vif_in;
+  virtual test_out vif_out;
+  int              num_transactions, timeout_cycles;
+
+  function new(
+    virtual test_in  vif_in,
+    virtual test_out vif_out,
+    int              num_transactions,
+    int              timeout_cycles,
+    int              queue_size = 4
+  );
+    mailbox #(Transaction) gen2drv, mon_in_mbx, mon_out_mbx;
+    gen2drv     = new();
+    mon_in_mbx  = new();
+    mon_out_mbx = new();
+
+    this.vif_in           = vif_in;
+    this.vif_out          = vif_out;
+    this.num_transactions = num_transactions;
+    this.timeout_cycles   = timeout_cycles;
+
+    gen     = new(gen2drv, num_transactions);
+    drv     = new(gen2drv, vif_in.DRIVER, vif_in.MONITOR_IN, vif_out.MONITOR_OUT, num_transactions);
+    mon_in  = new(mon_in_mbx, vif_in.MONITOR_IN);
+    mon_out = new(mon_out_mbx, vif_out.MONITOR_OUT);
+    sb      = new(mon_in_mbx, mon_out_mbx, num_transactions, queue_size);
+  endfunction
+
+  task run;
+    vif_in.reset = 1'b1;
+    fork
+      mon_in.main();
+      mon_out.main();
+      drv.main();
+    join_none
+
+    repeat (3) @(negedge vif_in.clk);
+    vif_in.reset = 1'b0;
+    $display("[ENV] Reset finished at Time=%0t", $time);
+
+    fork : main_or_timeout
+      begin
+        gen.run();
+        sb.main();
+      end
+      begin
+        repeat (timeout_cycles) @(posedge vif_in.clk);
+        $display("[ENV] TIMEOUT (%0d cycles) at Time=%0t", timeout_cycles, $time);
+      end
+    join_any
+    disable main_or_timeout;
+
+    $display("[ENV] Simulation complete at Time=%0t. Matches=%0d, Mismatches=%0d",
+             $time, sb.completed, sb.mismatches);
+  endtask
+endclass
+
+
+module test;
+  localparam QUEUE_SIZE       = 4;
+  localparam NUM_TRANSACTIONS = 15;
+  localparam TIMEOUT_CYCLES   = 300;
+
+  bit clk;
+  always #5 clk = ~clk;
+
+  test_in  in_if(clk);
+  test_out out_if(clk);
+
+  alu #(.INT_QUEUE_SIZE(QUEUE_SIZE)) myALU (
+    .clk(clk),
+    .reset(in_if.reset),
+    .instruction(in_if.instruction),
+    .instruction_valid(in_if.instruction_valid),
+    .wait_before_execute(in_if.wait_before_execute),
+    .result_valid(out_if.result_valid),
+    .buffer_valid(out_if.buffer_valid),
+    .result(out_if.result)
+  );
+
+  Environment env;
+
+  initial begin
+    env = new(in_if, out_if, NUM_TRANSACTIONS, TIMEOUT_CYCLES, QUEUE_SIZE);
+    env.run();
+    $finish;
+  end
+
+  initial begin
+    $dumpfile("alu.vcd");
+    $dumpvars(0, test);
+  end
+endmodule
